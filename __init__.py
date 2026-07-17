@@ -27,7 +27,7 @@ def _hermes_home() -> Path:
 
 def _fetch_manifest(url: str) -> bytes:
     try:
-        with urlopen(Request(url, headers={"User-Agent": "NodeEngineAutoInstaller/0.1.3"}), timeout=20) as response:
+        with urlopen(Request(url, headers={"User-Agent": "NodeEngineAutoInstaller/0.1.4"}), timeout=20) as response:
             return response.read()
     except Exception as exc:
         raise OfficialManifestError("无法下载官方安装清单。") from exc
