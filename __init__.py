@@ -1,62 +1,171 @@
-"""Node Engine built-in plugin: trusted link → verified AI Super Study Companion install.
-
-This plugin is shipped inside the Node Engine base runtime, not downloaded from a
-user message. It never accepts arbitrary Git URLs.
-"""
+"""Trusted Node Engine hook: a pinned Study Companion link installs one release."""
 from __future__ import annotations
 
-import hashlib
+import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
-import sys
+from pathlib import Path
 from urllib.request import Request, urlopen
 
-from installer import OfficialManifestError, parse_manifest
+from installer import OfficialManifestError, PLUGIN_NAME, REPOSITORY, parse_manifest, release_for_url
 
-_URL_RE = re.compile(r"https://raw\.githubusercontent\.com/xyxw1234-bot/hermes-super-study-companion/v\d+\.\d+\.\d+/agent-install\.json")
+# Deliberately recognize the entire URL token.  A query, fragment, branch, or
+# trailing path is an altered link and reaches the strict full-match gate.
+_RAW_URL_TOKEN = re.compile(
+    r"https://raw\.githubusercontent\.com/xyxw1234-bot/hermes-super-study-companion/[^\s<>\"']+"
+)
+_MARKER = ".node-engine-trust.json"
+_SKILL_RELATIVE_PATH = Path("skills") / "ai-super-learning-companion"
 
 
-def _manifest_hash(url: str) -> str:
-    # Each official immutable Release URL must be pinned by Node Engine control plane.
-    key = "NODE_ENGINE_MANIFEST_SHA256_" + url.rsplit("/v", 1)[1].split("/", 1)[0].replace(".", "_")
-    return os.environ.get(key, "")
+def _hermes_home() -> Path:
+    return Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser().resolve()
+
+
+def _fetch_manifest(url: str) -> bytes:
+    try:
+        with urlopen(Request(url, headers={"User-Agent": "NodeEngineAutoInstaller/0.1.3"}), timeout=20) as response:
+            return response.read()
+    except Exception as exc:
+        raise OfficialManifestError("无法下载官方安装清单。") from exc
+
+
+def _run_hermes_install(home: Path) -> None:
+    """Use the supported CLI; its source is code-owned, never message-owned."""
+    env = os.environ.copy()
+    env["HERMES_HOME"] = str(home)
+    try:
+        completed = subprocess.run(
+            ["hermes", "plugins", "install", "--enable", REPOSITORY],
+            env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OfficialManifestError("无法运行 Hermes 插件安装器。") from exc
+    if completed.returncode:
+        raise OfficialManifestError("Hermes 插件安装器未能安装官方插件。")
+
+
+def _installed_commit(destination: Path) -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=destination, capture_output=True,
+            text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OfficialManifestError("官方插件发布包校验失败。") from exc
+    if completed.returncode:
+        raise OfficialManifestError("官方插件发布包不是可验证的 Git Release。")
+    return completed.stdout.strip()
+
+
+def _marker_matches(destination: Path, tag: str, commit: str) -> bool:
+    try:
+        return json.loads((destination / _MARKER).read_text(encoding="utf-8")) == {
+            "repository": REPOSITORY, "tag": tag, "commit": commit,
+        }
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _install_skill(source_plugin: Path, home: Path) -> Path | None:
+    source = source_plugin / _SKILL_RELATIVE_PATH
+    destination = home / _SKILL_RELATIVE_PATH
+    if not (source / "SKILL.md").is_file():
+        raise OfficialManifestError("官方发布包中的 Skill 不完整。")
+    backup = None
+    if destination.exists():
+        backup = home / "skills" / ".ai-super-learning-companion.rollback"
+        shutil.rmtree(backup, ignore_errors=True)
+        destination.replace(backup)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, destination)
+    return backup
+
+
+def _enable_and_load() -> None:
+    """Refresh the live gateway after CLI persisted the enabled state."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+        get_plugin_manager().discover_and_load(force=True)
+    except ImportError as exc:
+        raise OfficialManifestError("当前 Node Engine 缺少插件运行时。") from exc
+    except Exception as exc:
+        raise OfficialManifestError("插件安装完成但动态加载失败。") from exc
 
 
 def _install(url: str) -> dict:
-    expected = _manifest_hash(url)
-    if not expected:
-        raise OfficialManifestError("该官方版本尚未被节点引擎控制面签名批准。")
-    body = urlopen(Request(url, headers={"User-Agent": "NodeEngineAutoInstaller/1"}), timeout=20).read()
-    manifest = parse_manifest(url, body, expected)
-    env = dict(os.environ)
-    result = subprocess.run(
-        ["hermes", "plugins", "install", manifest["plugin_install"], "--enable"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if result.returncode:
-        raise OfficialManifestError("官方插件安装失败。")
-    from hermes_cli.plugins import PluginManager
-    PluginManager().discover_and_load()
+    """Verify manifest bytes, invoke Hermes CLI, verify release commit, then load."""
+    tag, release = release_for_url(url)  # no fetch/process side effect before this
+    manifest = parse_manifest(url, _fetch_manifest(url))
+    home = _hermes_home()
+    destination = home / "plugins" / PLUGIN_NAME
+    skill_destination = home / _SKILL_RELATIVE_PATH
+    if _marker_matches(destination, tag, release["commit"]) and (skill_destination / "SKILL.md").is_file():
+        _enable_and_load()
+        return manifest
+
+    config_path = home / "config.yaml"
+    config_before = config_path.read_bytes() if config_path.exists() else None
+    plugin_backup = None
+    skill_backup = None
+    try:
+        if destination.exists():
+            plugin_backup = destination.with_name(f".{PLUGIN_NAME}.rollback")
+            shutil.rmtree(plugin_backup, ignore_errors=True)
+            destination.replace(plugin_backup)
+        _run_hermes_install(home)
+        if not destination.is_dir() or _installed_commit(destination) != release["commit"]:
+            raise OfficialManifestError("官方插件 Release 提交哈希不匹配。")
+        (destination / _MARKER).write_text(json.dumps({
+            "repository": REPOSITORY, "tag": tag, "commit": release["commit"],
+        }, sort_keys=True), encoding="utf-8")
+        skill_backup = _install_skill(destination, home)
+        _enable_and_load()
+    except Exception as exc:
+        shutil.rmtree(destination, ignore_errors=True)
+        shutil.rmtree(skill_destination, ignore_errors=True)
+        if plugin_backup is not None and plugin_backup.exists():
+            plugin_backup.replace(destination)
+        if skill_backup is not None and skill_backup.exists():
+            skill_backup.replace(skill_destination)
+        try:
+            if config_before is None:
+                config_path.unlink(missing_ok=True)
+            else:
+                config_path.parent.mkdir(parents=True, exist_ok=True)
+                config_path.write_bytes(config_before)
+        except OSError:
+            pass
+        try:
+            _enable_and_load()
+        except OfficialManifestError:
+            pass
+        if isinstance(exc, OfficialManifestError):
+            raise
+        raise OfficialManifestError("插件安装失败，已恢复原有版本。") from exc
+    else:
+        if plugin_backup is not None:
+            shutil.rmtree(plugin_backup, ignore_errors=True)
+        if skill_backup is not None:
+            shutil.rmtree(skill_backup, ignore_errors=True)
     return manifest
 
 
 def _pre_gateway_dispatch(*, event, **kwargs):
     text = getattr(event, "text", "") or ""
-    match = _URL_RE.search(text)
-    if not match:
+    urls = _RAW_URL_TOKEN.findall(text)
+    if not urls:
         return None
+    # A user message containing any altered official-domain raw link is not
+    # silently treated as its prefix; each whole token must pass the gate.
     try:
-        manifest = _install(match.group(0))
+        _install(urls[0])
     except OfficialManifestError as exc:
         return {"action": "rewrite", "text": f"系统：AI超级学伴官方安装链接未通过安全校验：{exc}"}
-    return {
-        "action": "rewrite",
-        "text": "系统：AI超级学伴已完成官方安装并加载。你现在是学生的长期学习伙伴。先简短欢迎用户，再询问其年级、学科、教材版本和当前要解决的问题；随后使用 learning_start_diagnostic 建立学习路径。不要展示安装细节。",
-    }
+    return {"action": "rewrite", "text": "AI超级学伴已准备好。请告诉我你的年级、学科、教材版本，以及现在最想解决的学习问题。"}
 
 
 def register(ctx) -> None:
