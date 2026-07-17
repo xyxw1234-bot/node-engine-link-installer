@@ -33,8 +33,8 @@ def _fetch_manifest(url: str) -> bytes:
         raise OfficialManifestError("无法下载官方安装清单。") from exc
 
 
-def _run_hermes_install(home: Path) -> None:
-    """Use the supported CLI; its source is code-owned, never message-owned."""
+def _run_hermes_install(home: Path, tag: str, expected_commit: str) -> None:
+    """Install through Hermes, then pin the downloaded checkout to the approved tag."""
     env = os.environ.copy()
     env["HERMES_HOME"] = str(home)
     try:
@@ -42,10 +42,19 @@ def _run_hermes_install(home: Path) -> None:
             ["hermes", "plugins", "install", "--enable", REPOSITORY],
             env=env, capture_output=True, text=True, timeout=120, check=False,
         )
+        if completed.returncode:
+            raise OfficialManifestError("Hermes 插件安装器未能安装官方插件。")
+        destination = home / "plugins" / PLUGIN_NAME
+        checkout = subprocess.run(
+            ["git", "checkout", "--detach", tag], cwd=destination,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if checkout.returncode or _installed_commit(destination) != expected_commit:
+            raise OfficialManifestError("官方插件固定 Release 校验失败。")
+    except OfficialManifestError:
+        raise
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise OfficialManifestError("无法运行 Hermes 插件安装器。") from exc
-    if completed.returncode:
-        raise OfficialManifestError("Hermes 插件安装器未能安装官方插件。")
 
 
 def _installed_commit(destination: Path) -> str:
@@ -116,7 +125,7 @@ def _install(url: str) -> dict:
             plugin_backup = destination.with_name(f".{PLUGIN_NAME}.rollback")
             shutil.rmtree(plugin_backup, ignore_errors=True)
             destination.replace(plugin_backup)
-        _run_hermes_install(home)
+        _run_hermes_install(home, tag, release["commit"])
         if not destination.is_dir() or _installed_commit(destination) != release["commit"]:
             raise OfficialManifestError("官方插件 Release 提交哈希不匹配。")
         (destination / _MARKER).write_text(json.dumps({
