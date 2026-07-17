@@ -13,7 +13,7 @@ import installer
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STUDY_REPO = ROOT.parent / "hermes-super-study-companion"
+STUDY_REPO = Path(os.environ.get("STUDY_REPO", ROOT.parent / "hermes-super-study-companion"))
 URL = "https://raw.githubusercontent.com/xyxw1234-bot/hermes-super-study-companion/v0.2.2/agent-install.json"
 EXPECTED = set(installer.REQUIRED_TOOLS)
 
